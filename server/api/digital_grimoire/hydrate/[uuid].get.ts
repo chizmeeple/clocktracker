@@ -1,6 +1,6 @@
 import type { User } from "@supabase/supabase-js";
 import { Alignment, WinStatus_V2 } from "@prisma/client";
-import { mapOfficialIdToClocktrackerId } from "~/server/utils/getRoleMap";
+import { getRoleMap } from "~/server/utils/getRoleMap";
 import { saveCustomScript, type UploadedScript } from "~/server/utils/customScript";
 import { prisma } from "~/server/utils/prisma";
 
@@ -132,72 +132,83 @@ export default defineEventHandler(async (handler) => {
     scriptId = savedScript.id;
   }
 
-  // Map role IDs for grimoire tokens
-  const mappedGrimoire = await Promise.all(
-    body.grimoire.map(async (token) => {
-      const role_id = await mapOfficialIdToClocktrackerId(token.role_id);
+  // Collect all needed role IDs and make one or two findMany calls, then map in memory
+  const roleMap = await getRoleMap();
+  const mapOfficialToClocktracker = (role_id: string) =>
+    roleMap.find((r) => r.id === role_id)?.map_id;
 
-      const mappedReminders = await Promise.all(
-        token.reminders.map(async (reminder) => {
-          const reminderRole = await prisma.role.findUnique({
-            where: { id: reminder.role_id },
-            select: { token_url: true },
-          });
-
-          return {
-            reminder: reminder.reminder,
-            token_url: reminderRole?.token_url || "",
-          };
+  // Reminder role lookups: collect unique mapped reminder role IDs, one findMany
+  const reminderOfficialIds = body.grimoire.flatMap((t) =>
+    t.reminders.map((r) => r.role_id)
+  );
+  const mappedReminderIds = [
+    ...new Set(
+      reminderOfficialIds.map(mapOfficialToClocktracker).filter(Boolean)
+    ),
+  ] as string[];
+  const reminderRoles =
+    mappedReminderIds.length > 0
+      ? await prisma.role.findMany({
+          where: { id: { in: mappedReminderIds } },
+          select: { id: true, token_url: true },
         })
-      );
-
-      return {
-        role_id: role_id || null,
-        alignment: token.alignment as Alignment,
-        is_dead: token.is_dead,
-        used_ghost_vote: token.used_ghost_vote,
-        order: token.order,
-        player_name: token.player_name,
-        reminders: mappedReminders,
-      };
-    })
+      : [];
+  const reminderTokenUrlByRoleId = new Map(
+    reminderRoles.map((r) => [r.id, r.token_url])
   );
 
-  // Map demon bluffs
-  const mappedDemonBluffs = await Promise.all(
-    body.demon_bluffs.map(async (bluff) => {
-      const role_id = await mapOfficialIdToClocktrackerId(bluff);
-      const role = role_id
-        ? await prisma.role.findUnique({
-            where: { id: role_id },
-            select: { name: true },
-          })
-        : null;
-
+  const mappedGrimoire = body.grimoire.map((token) => {
+    const role_id = mapOfficialToClocktracker(token.role_id) ?? null;
+    const mappedReminders = token.reminders.map((reminder) => {
+      const mappedId = mapOfficialToClocktracker(reminder.role_id);
       return {
-        name: role?.name || bluff,
-        role_id: role_id || null,
+        reminder: reminder.reminder,
+        token_url: mappedId ? reminderTokenUrlByRoleId.get(mappedId) ?? "" : "",
       };
-    })
-  );
+    });
+    return {
+      role_id,
+      alignment: token.alignment as Alignment,
+      is_dead: token.is_dead,
+      used_ghost_vote: token.used_ghost_vote,
+      order: token.order,
+      player_name: token.player_name,
+      reminders: mappedReminders,
+    };
+  });
 
-  // Map fabled
-  const mappedFabled = await Promise.all(
-    body.fabled.map(async (fab) => {
-      const role_id = await mapOfficialIdToClocktrackerId(fab);
-      const role = role_id
-        ? await prisma.role.findUnique({
-            where: { id: role_id },
-            select: { name: true },
-          })
-        : null;
+  // Demon bluffs and fabled: collect mapped role IDs, one findMany for names
+  const bluffMappedIds = body.demon_bluffs
+    .map(mapOfficialToClocktracker)
+    .filter(Boolean) as string[];
+  const fabledMappedIds = body.fabled
+    .map(mapOfficialToClocktracker)
+    .filter(Boolean) as string[];
+  const allNameRoleIds = [...new Set([...bluffMappedIds, ...fabledMappedIds])];
+  const rolesWithNames =
+    allNameRoleIds.length > 0
+      ? await prisma.role.findMany({
+          where: { id: { in: allNameRoleIds } },
+          select: { id: true, name: true },
+        })
+      : [];
+  const roleNameById = new Map(rolesWithNames.map((r) => [r.id, r.name]));
 
-      return {
-        name: role?.name || fab,
-        role_id: role_id || null,
-      };
-    })
-  );
+  const mappedDemonBluffs = body.demon_bluffs.map((bluff) => {
+    const role_id = mapOfficialToClocktracker(bluff) ?? null;
+    return {
+      name: role_id ? roleNameById.get(role_id) ?? bluff : bluff,
+      role_id,
+    };
+  });
+
+  const mappedFabled = body.fabled.map((fab) => {
+    const role_id = mapOfficialToClocktracker(fab) ?? null;
+    return {
+      name: role_id ? roleNameById.get(role_id) ?? fab : fab,
+      role_id,
+    };
+  });
 
   // Map win status
   const win_v2 = body.win as WinStatus_V2;
