@@ -92,6 +92,8 @@ export default defineEventHandler(async (handler) => {
     });
   });
 
+  const roleMap = await buildRoleMap(result);
+
   for (const row of result) {
     let is_storyteller = false;
     let script_id = null;
@@ -104,19 +106,21 @@ export default defineEventHandler(async (handler) => {
 
     if (row.starting_role) {
       player_characters.push(
-        await normalizePlayerCharacter(
+        normalizePlayerCharacter(
           row.starting_role,
           row.starting_related_role,
-          row.starting_alignment
+          row.starting_alignment,
+          roleMap
         )
       );
     }
 
     if (row.ending_role) {
-      const endCharacter = await normalizePlayerCharacter(
+      const endCharacter = normalizePlayerCharacter(
         row.ending_role,
         row.ending_related_role,
-        row.ending_alignment
+        row.ending_alignment,
+        roleMap
       );
 
       // If the ending character is different from the starting character, add it to the list
@@ -127,13 +131,7 @@ export default defineEventHandler(async (handler) => {
           endCharacter.alignment === player_characters[0]?.alignment
         )
       ) {
-        player_characters.push(
-          await normalizePlayerCharacter(
-            row.ending_role,
-            row.ending_related_role,
-            row.ending_alignment
-          )
-        );
+        player_characters.push(endCharacter);
       }
     }
 
@@ -265,47 +263,65 @@ export default defineEventHandler(async (handler) => {
   return fetchGames(user.id, user);
 });
 
-async function normalizePlayerCharacter(
+function buildRoleMapKey(name: string): string {
+  const n = name?.trim() ?? "";
+  if (n.toLowerCase() === "pit hag") {
+    return "pit-hag";
+  }
+  return n.toLowerCase();
+}
+
+async function buildRoleMap(rows: UploadedRow[]): Promise<Map<string, Role>> {
+  const uniqueNames = new Set<string>();
+  for (const row of rows) {
+    for (const raw of [
+      row.starting_role,
+      row.starting_related_role,
+      row.ending_role,
+      row.ending_related_role,
+    ]) {
+      if (raw?.trim()) {
+        uniqueNames.add(buildRoleMapKey(raw));
+      }
+    }
+  }
+  if (uniqueNames.size === 0) {
+    return new Map();
+  }
+  const roles = await prisma.role.findMany({
+    where: {
+      custom_role: false,
+      OR: [...uniqueNames].map((key) => ({
+        name: { equals: key === "pit-hag" ? "Pit-Hag" : key, mode: "insensitive" as const },
+      })),
+    },
+  });
+  const map = new Map<string, Role>();
+  for (const role of roles) {
+    map.set(role.name.toLowerCase(), role);
+  }
+  return map;
+}
+
+function normalizePlayerCharacter(
   role_input: string,
   related_input: string,
-  alignment_input: string
-): Promise<{
+  alignment_input: string,
+  roleMap: Map<string, Role>
+): {
   name: string;
   role_id: string | null;
   related: string;
   related_role_id: string | null;
   alignment: Alignment;
-}> {
-  if (role_input?.toLowerCase() === "pit hag") {
-    role_input = "Pit-Hag";
-  }
+} {
+  const roleKey = buildRoleMapKey(role_input);
+  const role = roleMap.get(roleKey) ?? null;
+  const related_role = related_input?.trim()
+    ? roleMap.get(buildRoleMapKey(related_input)) ?? null
+    : null;
 
-  let role: Role | null = null;
-  let related_role: Role | null = null;
   let alignment: Alignment = Alignment.NEUTRAL;
-
-  role = await prisma.role.findFirst({
-    where: {
-      name: {
-        equals: role_input,
-        mode: "insensitive",
-      },
-      custom_role: false,
-    },
-  });
-
-  if (related_input) {
-    related_role = await prisma.role.findFirst({
-      where: {
-        name: {
-          equals: related_input,
-          mode: "insensitive",
-        },
-        custom_role: false,
-      },
-    });
-  }
-
   if (alignment_input) {
     if (alignment_input.toLowerCase().trim() === "good") {
       alignment = Alignment.GOOD;
@@ -316,10 +332,13 @@ async function normalizePlayerCharacter(
     alignment = role.initial_alignment;
   }
 
+  const displayRoleInput = role_input?.toLowerCase() === "pit hag" ? "Pit-Hag" : role_input;
+  const displayRelatedInput = related_input;
+
   return {
-    name: role?.name || role_input,
+    name: role?.name ?? displayRoleInput,
     role_id: role?.id ?? null,
-    related: related_role?.name || related_input,
+    related: related_role?.name ?? displayRelatedInput,
     related_role_id: related_role?.id ?? null,
     alignment,
   };
