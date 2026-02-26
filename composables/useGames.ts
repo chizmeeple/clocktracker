@@ -597,10 +597,13 @@ export const useGames = defineStore("games", {
 
           async function uploadImportedGames(csv: string) {
             try {
-              const games = await $fetch<GameRecord[]>("/api/import", {
-                method: "POST",
-                body: JSON.stringify({ csv }),
-              });
+              const { games } = await $fetch<{ games: GameRecord[] }>(
+                "/api/import",
+                {
+                  method: "POST",
+                  body: JSON.stringify({ csv }),
+                }
+              );
 
               this_.$patch((state) => {
                 for (const game of games) {

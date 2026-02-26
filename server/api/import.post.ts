@@ -45,42 +45,45 @@ export default defineEventHandler(async (handler) => {
   const result = await new Promise<UploadedRow[]>((resolve, reject) => {
     papaparse.parse(body.csv, {
       header: true,
+      // Use CRLF as row delimiter when present so newlines inside quoted fields (e.g. multi-line Notes) are not treated as row breaks
+      newline: body.csv.includes("\r\n") ? "\r\n" : undefined,
       transformHeader: (header) => {
         switch (header) {
-          case "Date":
-            return "date";
-          case "Script":
-            return "script";
-          case 'Storyteller (say "me" if it was you)':
-            return "storyteller";
-          case "Online/In Person":
-            return "location_type";
-          case "Location (if in person)":
-            return "location";
-          case "Community":
-            return "community";
-          case "Player count":
-            return "player_count";
-          case "Traveler count":
-            return "traveler_count";
-          case "Game Result (win/loss)":
-            return "win";
-          case "Starting Role":
-            return "starting_role";
-          case "Starting Related Role":
-            return "starting_related_role";
-          case "Starting Alignment (if not default)":
-            return "starting_alignment";
-          case "Ending Role (if different)":
-            return "ending_role";
-          case "Ending Related Role":
-            return "ending_related_role";
-          case "Ending Alignment (if not default)":
-            return "ending_alignment";
-          case "Notes":
-            return "notes";
-          default:
-            return header;
+        case "Date":
+          return "date";
+        case "Script":
+          return "script";
+        case 'Storyteller (say "me" if it was you)':
+          return "storyteller";
+        case "Online/In Person":
+          return "location_type";
+        case "Location (if in person)":
+          return "location";
+        case "Community":
+          return "community";
+        case "Player count":
+          return "player_count";
+        case "Traveler count":
+          return "traveler_count";
+        case "Game Result (win/loss)":
+        case 'Game Result (win/loss; as storyteller: win=Good won, loss=Evil won)':
+          return "win";
+        case "Starting Role":
+          return "starting_role";
+        case "Starting Related Role":
+          return "starting_related_role";
+        case "Starting Alignment (if not default)":
+          return "starting_alignment";
+        case "Ending Role (if different)":
+          return "ending_role";
+        case "Ending Related Role":
+          return "ending_related_role";
+        case "Ending Alignment (if not default)":
+          return "ending_alignment";
+        case "Notes":
+          return "notes";
+        default:
+          return header;
         }
       },
       complete: (result) => {
@@ -92,7 +95,47 @@ export default defineEventHandler(async (handler) => {
     });
   });
 
-  for (const row of result) {
+  let skippedMissingDate = 0;
+  let skippedInvalidDate = 0;
+  let importedCount = 0;
+  const skippedRowsDetails: {
+    row: number;
+    reason: "missingDate" | "invalidDate";
+    preview: string;
+    content: Record<string, string>;
+  }[] = [];
+
+  for (let i = 0; i < result.length; i++) {
+    const row = result[i];
+    const csvRowNumber = i + 2; // 1-based, +1 for header
+    if (isEmptyRow(row)) continue; // Ignore blank lines (e.g. trailing newline at end of file)
+    const rawDate = row.date?.trim();
+    if (!rawDate) {
+      skippedMissingDate++;
+      skippedRowsDetails.push({
+        row: csvRowNumber,
+        reason: "missingDate",
+        preview: [row.script, row.location, row.community]
+          .filter(Boolean)
+          .join(" · ") || "(no details)",
+        content: rowContent(row),
+      });
+      continue; // Skip rows with missing date to avoid creating ghost games with today's date
+    }
+    const date = new Date(rawDate);
+    if (Number.isNaN(date.getTime())) {
+      skippedInvalidDate++;
+      skippedRowsDetails.push({
+        row: csvRowNumber,
+        reason: "invalidDate",
+        preview: row.script
+          ? `Date "${rawDate}" · ${row.script}`
+          : `Date "${rawDate}"`,
+        content: rowContent(row),
+      });
+      continue; // Skip rows with unparseable date
+    }
+
     let is_storyteller = false;
     let script_id = null;
     let location_type: LocationType = LocationType.ONLINE;
@@ -100,7 +143,6 @@ export default defineEventHandler(async (handler) => {
     let traveler_count: number | null = null;
     let win: "WIN" | "LOSS" | "NOT_RECORDED" = "NOT_RECORDED";
     const player_characters: Partial<Character>[] = [];
-    let date = row.date ? new Date(row.date) : new Date();
 
     if (row.starting_role) {
       player_characters.push(
@@ -260,10 +302,66 @@ export default defineEventHandler(async (handler) => {
         },
       },
     });
+    importedCount++;
   }
 
-  return fetchGames(user.id, user);
+  const games = await fetchGames(user.id, user);
+  const skippedRows = skippedMissingDate + skippedInvalidDate;
+  return {
+    games,
+    importedCount,
+    skippedRows,
+    skippedReasons:
+      skippedRows > 0
+        ? {
+            missingDate: skippedMissingDate,
+            invalidDate: skippedInvalidDate,
+          }
+        : undefined,
+    skippedRowsDetails:
+      skippedRowsDetails.length > 0 ? skippedRowsDetails : undefined,
+  };
 });
+
+const ROW_CONTENT_LABELS: Record<keyof UploadedRow, string> = {
+  date: "Date",
+  script: "Script",
+  storyteller: "Storyteller",
+  location_type: "Online/In Person",
+  location: "Location",
+  community: "Community",
+  player_count: "Player count",
+  traveler_count: "Traveler count",
+  win: "Result",
+  starting_role: "Starting role",
+  starting_related_role: "Starting related role",
+  starting_alignment: "Starting alignment",
+  ending_role: "Ending role",
+  ending_related_role: "Ending related role",
+  ending_alignment: "Ending alignment",
+  notes: "Notes",
+};
+
+function isEmptyRow(row: UploadedRow): boolean {
+  for (const key of Object.keys(ROW_CONTENT_LABELS) as (keyof UploadedRow)[]) {
+    if (row[key]?.trim()) return false;
+  }
+  return true;
+}
+
+function rowContent(row: UploadedRow): Record<string, string> {
+  const maxNotesLength = 200;
+  const out: Record<string, string> = {};
+  for (const [key, label] of Object.entries(ROW_CONTENT_LABELS)) {
+    const val = row[key as keyof UploadedRow]?.trim();
+    if (val === undefined || val === "") continue;
+    out[label] =
+      key === "notes" && val.length > maxNotesLength
+        ? `${val.slice(0, maxNotesLength)}…`
+        : val;
+  }
+  return out;
+}
 
 async function normalizePlayerCharacter(
   role_input: string,
